@@ -770,6 +770,9 @@ if (require.main === module) {
       // 18:30 avtomatik yakunlash va 17:55 eslatma rejalashtiruvchisi
       initAutoEndScheduler();
 
+      // Telegram bot /diyor buyrug'ini tinglash
+      initTelegramBotListener();
+
       // OnlinePBX 7 kunlik qo'ng'iroqlarni yuklash va har 25 soniyada yangilab turish
       initOnlinePbxSync();
 
@@ -6864,6 +6867,55 @@ async function handlePreviewTelegramReport(req, res, reqUrl) {
   } catch (err) {
     return sendJson(res, 500, { ok: false, error: err.message });
   }
+}
+
+let tgBotUpdateOffset = 0;
+let tgBotPollingActive = false;
+const tgBotStartUnix = Math.floor(Date.now() / 1000) - 5;
+
+async function pollTelegramBotUpdates() {
+  if (!tgBotPollingActive) return;
+  try {
+    const cfg = await getTelegramReportSettings();
+    if (cfg.bot_token) {
+      const url = `https://api.telegram.org/bot${cfg.bot_token}/getUpdates?offset=${tgBotUpdateOffset}&timeout=10&allowed_updates=${encodeURIComponent(JSON.stringify(['message']))}`;
+      const resp = await fetch(url);
+      const data = await resp.json().catch(() => null);
+      if (data && data.ok && Array.isArray(data.result)) {
+        for (const upd of data.result) {
+          if (upd.update_id >= tgBotUpdateOffset) {
+            tgBotUpdateOffset = upd.update_id + 1;
+          }
+          const msg = upd.message;
+          if (!msg || !msg.text || !msg.chat) continue;
+          if (msg.date && msg.date < tgBotStartUnix) continue;
+
+          const txt = String(msg.text).trim().toLowerCase();
+          const cmd = txt.split(/\s+/)[0].split('@')[0];
+          if (cmd === '/diyor') {
+            const chatId = String(msg.chat.id);
+            if (cfg.chat_id && chatId !== String(cfg.chat_id)) continue;
+            const dateIso = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Tashkent' });
+            console.log(`[TelegramBot]: /diyor buyrug'i keldi (chat: ${chatId}). ${dateIso} skrinshotlari yuborilmoqda...`);
+            sendDailyTelegramReportForDate(dateIso, { ...cfg, chat_id: chatId }).catch((e) => {
+              console.warn('[TelegramBot /diyor xatosi]:', e.message);
+            });
+          }
+        }
+      }
+    }
+  } catch (_) {
+    // Tarmoq vaqtincha uzilsa keyingi siklda davom etadi
+  }
+  if (tgBotPollingActive) {
+    setTimeout(pollTelegramBotUpdates, 2000);
+  }
+}
+
+function initTelegramBotListener() {
+  if (tgBotPollingActive) return;
+  tgBotPollingActive = true;
+  setTimeout(pollTelegramBotUpdates, 3000);
 }
 
 module.exports = {
