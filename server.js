@@ -3,6 +3,7 @@ const fs = require('fs');
 const path = require('path');
 const url = require('url');
 const crypto = require('crypto');
+const { renderPbxReportPng, sendTelegramPhoto, buildTelegramCaption } = require('./telegram-report');
 
 // Server to'xtab qolmasligi uchun barcha kutilmagan xatolarni ushlab qolish (Crash-Proof)
 process.on('uncaughtException', (err) => {
@@ -639,6 +640,18 @@ const server = http.createServer(async (req, res) => {
       if (req.method === 'GET') return handleGetApiToken(req, res);
       if (req.method === 'POST') return handleGenerateApiToken(req, res);
       if (req.method === 'DELETE') return handleRevokeApiToken(req, res);
+    }
+
+    // Telegram kunlik hisobot sozlamalari va yuborish
+    if (pathname === '/api/settings/telegram-report') {
+      if (req.method === 'GET') return handleGetTelegramReportSettings(req, res);
+      if (req.method === 'POST') return handleSaveTelegramReportSettings(req, res);
+    }
+    if (pathname === '/api/settings/telegram-report/test' && req.method === 'POST') {
+      return handleTestTelegramReport(req, res);
+    }
+    if (pathname === '/api/settings/telegram-report/preview' && req.method === 'GET') {
+      return handlePreviewTelegramReport(req, res, reqUrl);
     }
 
     // Tashqi tizimlar uchun ommaviy API (/api/external/*)
@@ -4722,6 +4735,9 @@ async function runServerScheduledChecks() {
         }
       }
     }
+
+    // 3. Har kuni belgilangan vaqtda (standart 17:01) Telegram guruhga kunlik hisobot skrinshotlarini yuborish
+    await checkAndSendDailyTelegramReport(dStr, h, m);
   } catch (err) {
     console.warn('[runServerScheduledChecks] xatolik:', err.message);
   }
@@ -6629,6 +6645,224 @@ async function handleRestV1Api(req, res, table, reqUrl) {
   } catch (err) {
     console.warn(`[handleRestV1Api GET ${table} DB xatosi]:`, err.message);
     return sendJson(res, 500, { error: err.message });
+  }
+}
+
+// ============================================================
+//  TELEGRAM GURUHGA KUNLIK HISOBOT (17:01)
+// ============================================================
+const telegramReportSentToday = {};
+let telegramReportInFlight = false;
+
+async function getTelegramReportSettings() {
+  const defaults = {
+    enabled: process.env.TELEGRAM_REPORT_ENABLED !== 'false',
+    bot_token: (process.env.TELEGRAM_BOT_TOKEN || '').trim(),
+    chat_id: (process.env.TELEGRAM_CHAT_ID || '').trim(),
+    send_time: (process.env.TELEGRAM_REPORT_TIME || '17:01').trim(),
+    last_sent_date: null,
+    last_sent_at: null,
+    last_error: null
+  };
+
+  const pool = getDbPool();
+  if (pool) {
+    try {
+      const r = await pool.query("SELECT value FROM public.settings WHERE key = 'telegram_report' LIMIT 1");
+      if (r.rows[0]?.value) {
+        const parsed = typeof r.rows[0].value === 'string' ? JSON.parse(r.rows[0].value) : r.rows[0].value;
+        return { ...defaults, ...parsed };
+      }
+    } catch (_) {}
+  }
+
+  const settings = readJsonData('settings.json', []);
+  const item = settings.find(s => s.key === 'telegram_report');
+  if (item?.value) {
+    try {
+      const parsed = typeof item.value === 'string' ? JSON.parse(item.value) : item.value;
+      return { ...defaults, ...parsed };
+    } catch (_) {}
+  }
+  return defaults;
+}
+
+async function saveTelegramReportSettings(data) {
+  const strVal = JSON.stringify(data);
+  const pool = getDbPool();
+  if (pool) {
+    try {
+      await pool.query(
+        "INSERT INTO public.settings (key, value, updated_at) VALUES ('telegram_report', $1, now()) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
+        [strVal]
+      );
+    } catch (_) {}
+  }
+  const list = readJsonData('settings.json', []);
+  const idx = list.findIndex(s => s.key === 'telegram_report');
+  if (idx >= 0) list[idx] = { key: 'telegram_report', value: data, updated_at: new Date().toISOString() };
+  else list.push({ key: 'telegram_report', value: data, created_at: new Date().toISOString() });
+  writeJsonData('settings.json', list);
+}
+
+async function generateBranchReportPng(branch, dateIso) {
+  if (branch === 'samarkand') {
+    samarkandPbxStatsCacheMap.clear();
+    const stats = await getSamarkandCallsStats(dateIso, dateIso, 'all', 'all');
+    const png = renderPbxReportPng({
+      branch: 'samarkand',
+      title: "Samarqand OnlinePBX — Operatorlar hisoboti",
+      dateIso,
+      statsData: stats
+    });
+    return { png, stats };
+  }
+  pbxStatsCacheMap.clear();
+  const stats = await getCallsStats(dateIso, dateIso, 'all', 'all');
+  const png = renderPbxReportPng({
+    branch: 'tashkent',
+    title: "Toshkent OnlinePBX — Operatorlar hisoboti",
+    dateIso,
+    statsData: stats
+  });
+  return { png, stats };
+}
+
+async function sendDailyTelegramReportForDate(dateIso, overrideConfig = null) {
+  const cfg = overrideConfig || await getTelegramReportSettings();
+  if (!cfg.bot_token || !cfg.chat_id) {
+    throw new Error("Telegram Bot Token yoki Guruh Chat ID kiritilmagan");
+  }
+
+  // Avval OnlinePBX dan bugungi eng yangi ma'lumotlarni sinxronlab olamiz
+  await Promise.allSettled([
+    syncOnlinePbxCalls({ days: 1 }).catch(() => {}),
+    typeof syncSamarkandOnlinePbxCalls === 'function'
+      ? syncSamarkandOnlinePbxCalls({ days: 1 }).catch(() => {})
+      : Promise.resolve()
+  ]);
+
+  const tashkent = await generateBranchReportPng('tashkent', dateIso);
+  const samarkand = await generateBranchReportPng('samarkand', dateIso);
+
+  await sendTelegramPhoto(
+    cfg.bot_token,
+    cfg.chat_id,
+    tashkent.png,
+    `tashkent_pbx_${dateIso}.png`,
+    buildTelegramCaption("Toshkent OnlinePBX — Kunlik hisobot", dateIso, tashkent.stats)
+  );
+
+  await sendTelegramPhoto(
+    cfg.bot_token,
+    cfg.chat_id,
+    samarkand.png,
+    `samarkand_pbx_${dateIso}.png`,
+    buildTelegramCaption("Samarqand OnlinePBX — Kunlik hisobot", dateIso, samarkand.stats)
+  );
+
+  return { ok: true, date: dateIso };
+}
+
+async function checkAndSendDailyTelegramReport(dStr, h, m) {
+  if (telegramReportInFlight || telegramReportSentToday[dStr]) return;
+  const cfg = await getTelegramReportSettings();
+  if (!cfg.enabled || !cfg.bot_token || !cfg.chat_id) return;
+  if (cfg.last_sent_date === dStr) {
+    telegramReportSentToday[dStr] = true;
+    return;
+  }
+
+  const timeParts = String(cfg.send_time || '17:01').split(':').map(Number);
+  const targetH = Number.isFinite(timeParts[0]) ? timeParts[0] : 17;
+  const targetM = Number.isFinite(timeParts[1]) ? timeParts[1] : 1;
+
+  const nowTotalMin = h * 60 + m;
+  const targetTotalMin = targetH * 60 + targetM;
+  // Belgilangan vaqtdan boshlab 15 daqiqalik oraliq ichida yuboriladi
+  if (nowTotalMin < targetTotalMin || nowTotalMin > targetTotalMin + 15) return;
+
+  telegramReportInFlight = true;
+  telegramReportSentToday[dStr] = true;
+  try {
+    console.log(`[TelegramReport]: ${dStr} uchun kunlik hisobot (${cfg.send_time}) Telegram guruhga yuborilmoqda...`);
+    await sendDailyTelegramReportForDate(dStr, cfg);
+    cfg.last_sent_date = dStr;
+    cfg.last_sent_at = new Date().toISOString();
+    cfg.last_error = null;
+    await saveTelegramReportSettings(cfg);
+    console.log(`[TelegramReport]: ${dStr} hisoboti Telegram guruhga muvaffaqiyatli yuborildi.`);
+  } catch (err) {
+    console.error('[TelegramReport] yuborish xatosi:', err.message);
+    cfg.last_error = err.message;
+    await saveTelegramReportSettings(cfg).catch(() => {});
+  } finally {
+    telegramReportInFlight = false;
+  }
+}
+
+async function handleGetTelegramReportSettings(req, res) {
+  try {
+    const cfg = await getTelegramReportSettings();
+    return sendJson(res, 200, { ok: true, data: cfg });
+  } catch (err) {
+    return sendJson(res, 500, { ok: false, error: err.message });
+  }
+}
+
+async function handleSaveTelegramReportSettings(req, res) {
+  try {
+    const body = await readJson(req);
+    const current = await getTelegramReportSettings();
+    const updated = {
+      ...current,
+      enabled: body.enabled !== false,
+      bot_token: String(body.bot_token != null ? body.bot_token : current.bot_token || '').trim(),
+      chat_id: String(body.chat_id != null ? body.chat_id : current.chat_id || '').trim(),
+      send_time: /^\d{2}:\d{2}$/.test(String(body.send_time || '').trim())
+        ? String(body.send_time).trim()
+        : (current.send_time || '17:01')
+    };
+    await saveTelegramReportSettings(updated);
+    return sendJson(res, 200, { ok: true, data: updated });
+  } catch (err) {
+    return sendJson(res, 500, { ok: false, error: err.message });
+  }
+}
+
+async function handleTestTelegramReport(req, res) {
+  try {
+    const body = await readJson(req);
+    const current = await getTelegramReportSettings();
+    const cfg = {
+      ...current,
+      bot_token: String(body.bot_token || current.bot_token || '').trim(),
+      chat_id: String(body.chat_id || current.chat_id || '').trim()
+    };
+    const dateIso = body.date || new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Tashkent' });
+    await sendDailyTelegramReportForDate(dateIso, cfg);
+    cfg.last_sent_at = new Date().toISOString();
+    cfg.last_error = null;
+    await saveTelegramReportSettings(cfg);
+    return sendJson(res, 200, { ok: true, message: "Bugungi hisobot skrinshotlari Telegram guruhga yuborildi!", date: dateIso });
+  } catch (err) {
+    return sendJson(res, 500, { ok: false, error: err.message });
+  }
+}
+
+async function handlePreviewTelegramReport(req, res, reqUrl) {
+  try {
+    const branch = String(reqUrl.searchParams.get('branch') || 'tashkent').toLowerCase();
+    const dateIso = reqUrl.searchParams.get('date') || new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Tashkent' });
+    const { png } = await generateBranchReportPng(branch, dateIso);
+    res.writeHead(200, {
+      'Content-Type': 'image/png',
+      'Content-Length': png.length,
+      'Cache-Control': 'no-store'
+    });
+    res.end(png);
+  } catch (err) {
+    return sendJson(res, 500, { ok: false, error: err.message });
   }
 }
 

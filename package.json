@@ -13,6 +13,7 @@
     "cleanup": "node -e \"require('./server.js').runRetentionCleanup(true).then(r => { console.log(r); process.exit(r?.ok ? 0 : 1); }).catch(e => { console.error(e); process.exit(1); })\""
   },
   "dependencies": {
+    "@resvg/resvg-js": "^2.6.2",
     "pg": "^8.11.3"
   },
   "engines": {

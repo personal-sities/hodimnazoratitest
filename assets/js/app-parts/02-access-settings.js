@@ -465,3 +465,106 @@ async function generateNewApiTokenPrompt() {
   }
 }
 
+// ============================================================
+// TELEGRAM GURUHGA KUNLIK HISOBOT (17:01)
+// ============================================================
+async function loadTelegramReportSettingsUI() {
+  const tokenEl = document.getElementById('tg_bot_token');
+  const chatEl = document.getElementById('tg_chat_id');
+  const timeEl = document.getElementById('tg_send_time');
+  const enabledEl = document.getElementById('tg_enabled');
+  const statusEl = document.getElementById('tg_report_status');
+  if (!tokenEl) return;
+
+  try {
+    const res = await serverApi('/api/settings/telegram-report');
+    if (res && res.ok && res.data) {
+      const d = res.data;
+      tokenEl.value = d.bot_token || '';
+      if (chatEl) chatEl.value = d.chat_id || '';
+      if (timeEl) timeEl.value = d.send_time || '17:01';
+      if (enabledEl) enabledEl.checked = d.enabled !== false;
+      if (statusEl) {
+        if (d.last_error) {
+          statusEl.style.color = 'var(--danger)';
+          statusEl.textContent = `Oxirgi xatolik: ${d.last_error}`;
+        } else if (d.last_sent_at) {
+          const dt = new Date(d.last_sent_at);
+          statusEl.style.color = '#10b981';
+          statusEl.textContent = `Oxirgi yuborilgan vaqt: ${dt.toLocaleDateString('uz-UZ')} ${dt.toLocaleTimeString('uz-UZ', { hour: '2-digit', minute: '2-digit' })}`;
+        } else {
+          statusEl.style.color = 'var(--text3)';
+          statusEl.textContent = `Holat: Har kuni soat ${d.send_time || '17:01'} da yuborishga tayyor`;
+        }
+      }
+    }
+  } catch (err) {
+    console.error('loadTelegramReportSettingsUI error:', err);
+  }
+}
+
+async function saveTelegramReportSettings() {
+  const bot_token = (document.getElementById('tg_bot_token')?.value || '').trim();
+  const chat_id = (document.getElementById('tg_chat_id')?.value || '').trim();
+  const send_time = (document.getElementById('tg_send_time')?.value || '17:01').trim();
+  const enabled = Boolean(document.getElementById('tg_enabled')?.checked);
+
+  if (enabled && (!bot_token || !chat_id)) {
+    toast('warn', 'Telegram', "Bot Token va Guruh Chat ID ni kiriting!");
+    return;
+  }
+
+  try {
+    const res = await serverApi('/api/settings/telegram-report', {
+      method: 'POST',
+      body: JSON.stringify({ enabled, bot_token, chat_id, send_time })
+    });
+    if (res && res.ok) {
+      toast('success', 'Telegram', `Sozlamalar saqlandi! Har kuni soat ${send_time} da yuboriladi.`);
+      loadTelegramReportSettingsUI();
+    } else {
+      toast('error', 'Xatolik', res?.error || "Saqlashda xatolik yuz berdi");
+    }
+  } catch (err) {
+    toast('error', 'Xatolik', err.message || "Server bilan aloqa uzildi");
+  }
+}
+
+async function sendTelegramReportNow() {
+  const bot_token = (document.getElementById('tg_bot_token')?.value || '').trim();
+  const chat_id = (document.getElementById('tg_chat_id')?.value || '').trim();
+  if (!bot_token || !chat_id) {
+    toast('warn', 'Telegram', "Avval Bot Token va Guruh Chat ID ni kiriting!");
+    return;
+  }
+  const btn = document.getElementById('btn_tg_test');
+  if (btn) btn.disabled = true;
+  try {
+    await serverApi('/api/settings/telegram-report', {
+      method: 'POST',
+      body: JSON.stringify({
+        enabled: Boolean(document.getElementById('tg_enabled')?.checked),
+        bot_token,
+        chat_id,
+        send_time: (document.getElementById('tg_send_time')?.value || '17:01').trim()
+      })
+    });
+    const res = await serverApi('/api/settings/telegram-report/test', {
+      method: 'POST',
+      timeoutMs: 30000,
+      body: JSON.stringify({ bot_token, chat_id })
+    });
+    if (res && res.ok) {
+      toast('success', 'Yuborildi!', "Bugungi Toshkent va Samarqand hisobot skrinshotlari Telegram guruhga yuborildi!");
+      loadTelegramReportSettingsUI();
+    } else {
+      toast('error', 'Telegram xatosi', res?.error || "Yuborib bo'lmadi");
+    }
+  } catch (err) {
+    toast('error', 'Xatolik', err.message || "Yuborishda xatolik yuz berdi");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+
